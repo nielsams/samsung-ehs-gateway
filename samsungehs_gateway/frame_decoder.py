@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .frame_parser import ParsedPacket
+
 _LOGGER = logging.getLogger(__name__)
 
 # 1.1: power/energy messages emit raw W / Wh (1.0 applied an incorrect ×0.1 scale)
@@ -55,7 +57,7 @@ MESSAGE_REGISTRY: dict[int, MessageDef] = {
     0x82E7: MessageDef("eva_out_temperature",           "temp"),
 
     # ── Outdoor mechanical ──
-    0x8229: MessageDef("eev_position",                  "int", signed=False),
+    0x8229: MessageDef("eev_position",                  "int", signed=False, unit="steps"),
     0x8237: MessageDef("target_compressor_frequency",   "int", signed=False, unit="Hz"),
     0x8238: MessageDef("compressor_frequency",          "int", signed=False, unit="Hz"),
     0x823D: MessageDef("fan_1_speed",                   "int", signed=False, unit="RPM"),
@@ -70,7 +72,7 @@ MESSAGE_REGISTRY: dict[int, MessageDef] = {
     0x4238: MessageDef("leaving_water_temperature",     "temp"),
     0x4247: MessageDef("flow_set_point_temperature",    "temp"),
     0x4248: MessageDef("water_law_target_temperature",  "temp"),
-    0x427C: MessageDef("compressor_dhw_standard_temperature", "float", arithmetic=0.1, signed=True),
+    0x427C: MessageDef("compressor_dhw_standard_temperature", "float", arithmetic=0.1, signed=True, unit="°C"),
 
     # ── Indoor sensors ──
     0x42E9: MessageDef("flow_rate",                     "float", arithmetic=0.1, signed=False, unit="L/min"),
@@ -166,30 +168,27 @@ def _decode_value(msg_def: MessageDef, payload: bytes) -> Any:
     return payload.hex()
 
 
+def is_telemetry(packet: ParsedPacket) -> bool:
+    return (
+        isinstance(packet, ParsedPacket)
+        and packet.packet_type == PACKET_TYPE_NORMAL
+        and packet.data_type in (DATA_TYPE_NOTIFICATION, DATA_TYPE_RESPONSE)
+        and packet.crc_ok
+    )
+
+
 class FrameDecoder:
     """Decodes parsed NASA packets into structured dicts."""
 
     def __init__(self) -> None:
         self._state: dict[str, dict[str, Any]] = {}
 
-    def decode(self, packet: "ParsedPacket") -> dict[str, Any] | None:  # noqa: F821
+    def decode(self, packet: ParsedPacket) -> dict[str, Any] | None:
         """Decode a ParsedPacket into a JSON-serialisable dict.
 
         Returns None if the packet contains no known messages.
         """
-        from .frame_parser import ParsedPacket  # avoid circular at module level
-
-        if not isinstance(packet, ParsedPacket):
-            return None
-
-        # Only decode NORMAL packets with NOTIFICATION or RESPONSE data
-        if packet.packet_type != PACKET_TYPE_NORMAL:
-            return None
-        if packet.data_type not in (DATA_TYPE_NOTIFICATION, DATA_TYPE_RESPONSE):
-            return None
-
-        # Drop frames with CRC errors
-        if not packet.crc_ok:
+        if not is_telemetry(packet):
             return None
 
         # Drop heartbeat frames (short packets with no useful data)

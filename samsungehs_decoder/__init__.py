@@ -1,1 +1,0 @@
-"""Samsung EHS MQTT Decoder."""

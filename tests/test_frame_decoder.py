@@ -7,11 +7,11 @@ import struct
 
 import pytest
 
-from samsungehs_decoder.frame_decoder import (
+from samsungehs_gateway.frame_decoder import (
     FrameDecoder, MESSAGE_REGISTRY, _decode_value, _detect_frame_type,
     MessageDef, _ERROR_CODE_NONE,
 )
-from samsungehs_decoder.frame_parser import ParsedPacket, NasaMessage
+from samsungehs_gateway.frame_parser import ParsedPacket, NasaMessage
 
 
 def _make_parsed_packet(

@@ -1,0 +1,1 @@
+"""Samsung EHS Gateway."""

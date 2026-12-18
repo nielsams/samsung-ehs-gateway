@@ -7,8 +7,8 @@ import struct
 
 import pytest
 
-from samsungehs_decoder.frame_buffer import FrameBuffer, STX, ETX, MAX_PACKET_LEN
-from samsungehs_decoder.frame_parser import FrameParser, ParsedPacket, NasaMessage
+from samsungehs_gateway.frame_buffer import FrameBuffer, STX, ETX, MAX_PACKET_LEN
+from samsungehs_gateway.frame_parser import FrameParser, ParsedPacket, NasaMessage
 
 
 def _build_packet(data_payload: bytes) -> bytes:

@@ -1,0 +1,4 @@
+*
+!requirements.txt
+!samsungehs_gateway/
+samsungehs_gateway/__pycache__/

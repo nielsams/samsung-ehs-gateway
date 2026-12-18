@@ -4,16 +4,16 @@
 
 Lightweight, standalone Python service that decodes Samsung EHS heat pump RS485 frames from MQTT and republishes them as structured JSON. Runs as a container — no Home Assistant dependency at runtime.
 
-All code lives in the `samsungehs_decoder/` package.
+All code lives in the `samsungehs_gateway/` package.
 
 ## Build, Test, Run
 
 ```bash
-pip install -r requirements.txt        # only dependency: paho-mqtt
+pip install -r requirements.txt pytest httpx
 python -m pytest tests/ -v             # run all tests
 python -m pytest tests/test_frame_parser.py::TestFrameParser::test_parse_single_variable_message  # single test
-python -m samsungehs_decoder           # run the service (needs MQTT broker)
-docker build -t samsungehs-decoder .   # build container
+python -m samsungehs_gateway           # needs MQTT broker and api.htpasswd
+docker build -t samsung-ehs-gateway .   # build container
 ```
 
 ## Architecture
@@ -22,14 +22,14 @@ docker build -t samsungehs-decoder .   # build container
 MQTT (heatpump/raw) → FrameBuffer → FrameParser → FrameDecoder → MQTT (heatpump/decoded)
 ```
 
-All code lives in the `samsungehs_decoder/` package. Four classes, each with a single responsibility:
+The parser also feeds `RegisterStore` (SQLite) before MQTT throttling. `api.py` exposes authenticated FastAPI views and allowlisted DHW requests. Simulated mode must never publish commands. Live requests must pass the same safeguards and must never update observed registers or replay persisted commands.
 
 | Class | File | Role |
 |---|---|---|
 | `FrameBuffer` | `frame_buffer.py` | Accumulates raw bytes (binary or hex-string), finds STX `0x32`, extracts complete packets by size field |
 | `FrameParser` | `frame_parser.py` | Validates STX/ETX/CRC-16, extracts header (addresses, type, capacity) and message list |
 | `FrameDecoder` | `frame_decoder.py` | Maps NASA message IDs to named sensor fields, converts values, merges per-device state |
-| `MQTTClient` | `mqtt_client.py` | paho-mqtt v5 subscribe/publish, auto-reconnect, signal handling |
+| `MQTTClient` | `mqtt_client.py` | paho-mqtt v5 subscribe/publish and auto-reconnect |
 
 ### NASA Protocol Summary
 
@@ -92,8 +92,8 @@ The decoder merges messages per source device and publishes the accumulated stat
 
 ## Conventions
 
-- Only runtime dependency is `paho-mqtt` — keep the container image small.
-- All configuration through environment variables (no config files).
+- Keep runtime dependencies small. Configuration uses environment variables and a mounted bcrypt htpasswd file.
+- Put API-only register definitions in `registers.py` so they do not change the MQTT v1.1 payload.
 - New sensors: add a `MessageDef` entry to `MESSAGE_REGISTRY` in `frame_decoder.py` with the hex message ID, field name, and decode type.
 - Tests use pytest. Test helpers `_build_packet()` and `_make_data()` construct valid NASA packets for test input.
 - Must run continuously without memory leaks.

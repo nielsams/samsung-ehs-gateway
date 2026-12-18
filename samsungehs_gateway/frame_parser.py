@@ -33,6 +33,7 @@ class ParsedPacket:
     messages: tuple[NasaMessage, ...] = field(default_factory=tuple)
     crc_ok: bool = True
     raw_length: int = 0
+    complete: bool = True
 
 
 class FrameParser:
@@ -119,4 +120,9 @@ class FrameParser:
             messages=tuple(messages),
             crc_ok=crc_ok,
             raw_length=len(packet),
+            complete=(
+                len(messages) == capacity
+                and offset == len(data)
+                and int.from_bytes(packet[1:3], "big") == len(packet) - 2
+            ),
         )

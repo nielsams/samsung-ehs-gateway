@@ -1,14 +1,31 @@
 services:
-  samsungehs-decoder:
+  samsung-ehs-gateway:
     build: .
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./gateway-data:/data
     environment:
-      MQTT_HOST: ""                    # MQTT broker hostname or IP
+      API_HOST: 0.0.0.0
+      API_PASSWORD_FILE: /data/api.htpasswd
+      STATE_DB: /data/registers.sqlite3
+      WRITE_MODE: "live"  # simulated or live
+      WRITABLE_ENDPOINTS: "dhw/target"
+      WRITE_USERS: "testuser"
+      DHW_TARGET_MIN: "35"
+      DHW_TARGET_MAX: "60"
+      DHW_TARGET_MAX_CHANGE: "25"
+      WRITE_STATE_MAX_AGE: "300"
+      WRITE_COOLDOWN: "20"
+      MQTT_HOST: "${EHS_MQTT_HOST}"
       MQTT_PORT: "1883"
-      MQTT_USER: ""                    # leave empty if no auth
-      MQTT_PASSWORD: ""
+      MQTT_USER: "ehs-gateway"                    # leave empty if no auth
+      MQTT_PASSWORD: "${EHS_MQTT_PASSWORD}"
       MQTT_TOPIC_RAW: "/heatpump/raw"
-      MQTT_TOPIC_DECODED: "/heatpump/decoded"
+      MQTT_TOPIC_DECODED: "/heatpump/decoded-test"
+      MQTT_TOPIC_COMMAND: "/heatpump/command"
+      MQTT_TOPIC_COMMAND_STATUS: "/heatpump/command-status"
       DECODED_MESSAGE_EXPIRY: "3600"   # TTL in seconds for decoded MQTT messages
       BROADCAST_INTERVAL: "10"         # seconds between publishes per source/frame_type
       LOG_LEVEL: "INFO"                # DEBUG for troubleshooting
