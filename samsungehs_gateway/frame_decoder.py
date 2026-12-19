@@ -68,7 +68,9 @@ MESSAGE_REGISTRY: dict[int, MessageDef] = {
     0x8414: MessageDef("energy_consumption",            "energy", unit="Wh"),
 
     # ── Indoor temperatures ──
+    0x4235: MessageDef("dhw_target_temperature",        "temp"),
     0x4236: MessageDef("return_water_temperature",      "temp"),
+    0x4237: MessageDef("dhw_tank_temperature",          "temp"),
     0x4238: MessageDef("leaving_water_temperature",     "temp"),
     0x4247: MessageDef("flow_set_point_temperature",    "temp"),
     0x4248: MessageDef("water_law_target_temperature",  "temp"),
@@ -94,6 +96,7 @@ MESSAGE_REGISTRY: dict[int, MessageDef] = {
 # Message IDs used for frame type classification
 _MAIN_INDICATORS = {0x8237, 0x8238}     # compressor frequency
 _DHW_INDICATORS = {0x4263, 0x4264}      # DHW timers
+_DHW_TEMPERATURES = {0x4235, 0x4237}
 _ERROR_CODE_NONE = "ffff"
 
 
@@ -109,7 +112,7 @@ def _detect_frame_type(
         return "error"
 
     if raw_length < 25:
-        return "heartbeat"
+        return "dhw" if message_ids & _DHW_TEMPERATURES else "heartbeat"
     if raw_length < 40:
         return "mode"
     if raw_length < 55:
@@ -191,13 +194,15 @@ class FrameDecoder:
         if not is_telemetry(packet):
             return None
 
-        # Drop heartbeat frames (short packets with no useful data)
-        if packet.raw_length < 25:
-            return None
-
         payload_fields: dict[str, Any] = {}
         message_ids: set[int] = set()
         for msg in packet.messages:
+            # Standalone DHW notifications are shorter than the heartbeat cutoff.
+            if msg.message_id in _DHW_TEMPERATURES:
+                if not packet.complete:
+                    continue
+            elif packet.raw_length < 25:
+                continue
             message_ids.add(msg.message_id)
             msg_def = MESSAGE_REGISTRY.get(msg.message_id)
             if msg_def is None:

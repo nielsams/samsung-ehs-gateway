@@ -441,10 +441,31 @@ def test_live_observations_not_merged_or_throttled(store, api, monkeypatch):
     assert again["last_seen"] > changed["last_seen"]
     assert api.get("/v1/heating/offset").json()["registers"] == [offset]
     gateway._flush(broker)
-    broker.publish.assert_called_once()
+    assert broker.publish.call_count == 2
+    snapshots = {}
+    for call in broker.publish.call_args_list:
+        snapshot = json.loads(call.kwargs["payload"])
+        snapshots[snapshot["frame_type"]] = snapshot["payload"]
+    assert snapshots["mode"] == {
+        "water_law_target_temperature": -4.0, "dhw_target_temperature": 50.0, "dhw_tank_temperature": 45.0,
+    }
+    assert snapshots["dhw"] == {**snapshots["mode"], "dhw_target_temperature": 55.0}
     args = broker.publish.call_args.kwargs
-    assert json.loads(args["payload"])["payload"] == {"water_law_target_temperature": -4.0}
     assert args["retain"] and args["properties"].MessageExpiryInterval == 3600
+
+
+def test_short_dhw_reports_publish_only_observed_temperatures(store, monkeypatch):
+    monkeypatch.setenv("BROADCAST_INTERVAL", "0")
+    gateway = MQTTClient(store)
+    indoor = bytes.fromhex("200000")
+    receive(gateway, "4235 0226", source=indoor, pkt_data_type=0x13).publish.assert_not_called()
+    receive(gateway, "4235 0226 00", source=indoor).publish.assert_not_called()
+    tank = receive(gateway, "4237 01c7", source=indoor)
+    assert json.loads(tank.publish.call_args.kwargs["payload"])["payload"] == {"dhw_tank_temperature": 45.5}
+    target = receive(gateway, "4235 022b", source=indoor)
+    assert json.loads(target.publish.call_args.kwargs["payload"])["payload"] == {
+        "dhw_target_temperature": 55.5, "dhw_tank_temperature": 45.5,
+    }
 
 
 def test_rejected_frames_and_retained_replays(store, api):

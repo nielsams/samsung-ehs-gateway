@@ -125,6 +125,7 @@ def gateway(tmp_path_factory):
                 "PATH": os.environ["PATH"], "API_PORT": str(api_port), "API_PASSWORD_FILE": str(passwords),
                 "STATE_DB": str(work / "state.sqlite3"), "MQTT_HOST": "127.0.0.1", "MQTT_PORT": str(port),
                 "MQTT_TOPIC_RAW": "/heatpump/raw", "MQTT_TOPIC_COMMAND": TOPIC,
+                "BROADCAST_INTERVAL": "0",
                 "WRITE_MODE": "live", "WRITABLE_ENDPOINTS": "dhw/target", "WRITE_USERS": "writer",
                 "DHW_TARGET_MIN": "35", "DHW_TARGET_MAX": "60", "DHW_TARGET_MAX_CHANGE": "10",
                 "WRITE_STATE_MAX_AGE": "300", "WRITE_COOLDOWN": "60",
@@ -136,15 +137,24 @@ def gateway(tmp_path_factory):
         for _ in range(100):
             assert process.poll() is None, "Gateway exited during startup"
             try:
-                # Single observed 55 C notification, short enough not to produce decoded MQTT.
-                monitor.publish("/heatpump/raw", bytes.fromhex("320012200000b300ffc01443014235022663cf34"))
-                if client.get(URL).status_code == 200:
+                if client.get(URL).status_code == 404:
                     break
             except httpx.ConnectError:
                 pass
             time.sleep(0.05)
         else:
-            pytest.fail("Gateway did not receive test telemetry")
+            pytest.fail("Gateway API did not start")
+        for _ in range(5):
+            monitor.publish("/heatpump/raw", bytes.fromhex("320012200000b300ffc01443014235022663cf34"))
+            try:
+                decoded = messages.get(timeout=1)
+                break
+            except queue.Empty:
+                continue
+        else:
+            pytest.fail("Gateway did not publish the observed DHW target")
+        assert decoded.topic == "heatpump/decoded" and decoded.retain
+        assert json.loads(decoded.payload)["payload"] == {"dhw_target_temperature": 55.0}
         yield client, messages
 
 

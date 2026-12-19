@@ -208,7 +208,9 @@ Each decoded message is published as a retained MQTT message with the following 
 | `dhw` | Domestic hot water data |
 | `error` | Error condition (includes `error_code` in payload) |
 
-Heartbeat frames are dropped and never published.
+Indoor payloads include `dhw_target_temperature` (setpoint, `0x4235`) and
+`dhw_tank_temperature` (measured tank temperature, `0x4237`) in °C once observed.
+Short DHW temperature reports are published as `dhw` frames. Heartbeats are dropped.
 
 ### Known Devices
 

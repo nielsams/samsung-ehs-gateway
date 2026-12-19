@@ -16,8 +16,6 @@ REGISTERS = {
     0x4001: MessageDef("indoor_mode", "enum"),
     0x4065: MessageDef("dhw_power", "enum"),
     0x4066: MessageDef("dhw_mode", "enum"),
-    0x4235: MessageDef("dhw_target_temperature", "temp"),
-    0x4237: MessageDef("dhw_tank_temperature", "temp"),
     0x4248: MessageDef("heating_offset", "temp"),
 }
 

@@ -175,7 +175,7 @@ class TestFrameDecoder:
         assert decoder.decode(pkt) is None
 
     def test_heartbeat_dropped(self):
-        """Packets shorter than 25 bytes (heartbeat) are dropped immediately."""
+        """Short packets without DHW temperatures are dropped."""
         decoder = FrameDecoder()
         pkt = _make_parsed_packet([(0x8204, b"\x00\xE1")], raw_length=20)
         assert decoder.decode(pkt) is None
