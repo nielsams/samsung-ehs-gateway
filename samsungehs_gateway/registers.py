@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .frame_decoder import ADDRESS_NAMES, MESSAGE_REGISTRY, MessageDef, _decode_value, is_telemetry
 from .frame_parser import ParsedPacket
@@ -25,6 +26,7 @@ class RegisterStore:
         if stale_seconds <= 0:
             raise ValueError("STATE_STALE_SECONDS must be positive")
         self._stale_seconds = stale_seconds
+        self.path = Path(path)
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=0.25)
         self._db.row_factory = sqlite3.Row

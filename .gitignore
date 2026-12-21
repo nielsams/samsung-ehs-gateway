@@ -9,6 +9,7 @@ venv/
 .env
 api.htpasswd
 *.sqlite3*
+commands.log
 /captures/
 .DS_Store
 *.egg-info/

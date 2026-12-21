@@ -85,6 +85,33 @@ def observe_target(store):
     receive(MQTTClient(store), "4235 0226", source=bytes.fromhex("200000"))
 
 
+def test_command_log_appends_accepted_changes_only(store, dry_run, tmp_path):
+    observe_target(store)
+    path = tmp_path / "commands.log"
+    assert simulate(dry_run, auth=("reader", "test")).status_code == 403
+    assert simulate(dry_run, temperature=54.25).status_code == 422
+    assert simulate(dry_run, temperature=55).json()["status"] == "no_change"
+    assert not path.exists()
+    path.write_text("previous entry\n")
+    first = simulate(dry_run, temperature=54.5).json()
+    second = simulate(dry_run, expected=53).json()
+    assert second["status"] == "rejected"
+    assert path.read_text().splitlines() == [
+        "previous entry",
+        f"{first['created_at']} [simulated] [automation] [/v1/dhw/target] "
+        '[{"temperature":54.5,"expected_temperature":55.0}]',
+    ]
+
+
+def test_command_log_failure_preserves_sqlite_result(store, dry_run, tmp_path, caplog):
+    observe_target(store)
+    (tmp_path / "commands.log").mkdir()
+    result = simulate(dry_run).json()
+    assert result["status"] == "simulated"
+    assert result["command_id"] in caplog.text
+    assert dry_run.get("/v1/commands/" + result["command_id"]).json() == result
+
+
 def test_default_mode_never_calls_configured_publisher(store, password_file, monkeypatch):
     monkeypatch.delenv("WRITE_MODE", raising=False)
     monkeypatch.setenv("WRITABLE_ENDPOINTS", "dhw/target")
@@ -106,7 +133,7 @@ def test_default_mode_never_calls_configured_publisher(store, password_file, mon
     assert json.loads(event.kwargs["payload"]) == result
 
 
-def test_status_failure_does_not_retry_or_mask_command(store, password_file, monkeypatch, caplog):
+def test_status_failure_does_not_retry_or_mask_command(store, password_file, monkeypatch, caplog, tmp_path):
     monkeypatch.setenv("WRITE_MODE", "live")
     monkeypatch.setenv("MQTT_TOPIC_COMMAND", "/heatpump/command-test")
     monkeypatch.setenv("WRITABLE_ENDPOINTS", "dhw/target")
@@ -121,6 +148,10 @@ def test_status_failure_does_not_retry_or_mask_command(store, password_file, mon
     )) as client:
         result = simulate(client, auth=("automation", "test")).json()
     assert result["status"] == "published"
+    assert (tmp_path / "commands.log").read_text().splitlines() == [
+        f"{result['created_at']} [real] [automation] [/v1/dhw/target] "
+        '[{"temperature":54.0,"expected_temperature":55.0}]',
+    ]
     publish.assert_called_once()
     assert gateway._client.publish.call_count == 2
     assert result["command_id"] in caplog.text
@@ -346,7 +377,7 @@ def test_reconnect_and_service_tool_block_publication(test_transport):
     gateway._client.publish.assert_not_called()
 
 
-def test_timeout_is_not_retried_or_confirmed(test_transport):
+def test_timeout_is_not_retried_or_confirmed(test_transport, tmp_path):
     client, gateway = test_transport
     info = gateway._client.publish.return_value
     info.rc = 0
@@ -355,6 +386,7 @@ def test_timeout_is_not_retried_or_confirmed(test_transport):
     assert result.status_code == 503
     assert result.json()["status"] == "unknown" and result.json()["transmitted"] is None
     assert simulate(client).status_code == 429
+    assert not (tmp_path / "commands.log").exists()
     gateway._client.publish.assert_called_once()
 
 

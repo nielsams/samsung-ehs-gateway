@@ -89,6 +89,18 @@ Both modes publish non-retained QoS 1 status events to `MQTT_TOPIC_COMMAND_STATU
 (default `/heatpump/command-status`). Requests never overwrite observations.
 The gateway never retries or replays commands, including those with `unknown` delivery.
 
+The gateway appends only accepted changes to `commands.log` beside
+`STATE_DB` (`./gateway-data/commands.log` in Compose). Example in UTC:
+
+```text
+2026-12-20T20:03:34.916000+00:00 [real] [automation] [/v1/dhw/target] [{"temperature":54.5,"expected_temperature":55.0}]
+```
+
+`real` means locally published to MQTT, not confirmed by the heat pump. `simulated`
+means accepted without transmission. Rejected, unchanged, pending and uncertain
+requests stay out of the file. SQLite remains the command history if file logging
+fails; the gateway reports the error without interrupting command processing.
+
 ## Development
 
 ```bash

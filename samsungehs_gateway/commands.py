@@ -1,17 +1,20 @@
 """Validate, audit and optionally publish DHW requests."""
 
 import json
+import logging
 import os
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Annotated
+from urllib.parse import quote
 from uuid import uuid4
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from .registers import RegisterStore
 
+_LOGGER = logging.getLogger(__name__)
 ENDPOINT = "dhw/target"
 INDOOR = "200000"
 TARGET = 0x4235
@@ -111,6 +114,8 @@ class DhwCommands:
 
     def record(self, username: str, request: TargetRequest) -> sqlite3.Row:
         row = self._reserve(username, request)
+        if row["status"] == "simulated":
+            self._log_request(row, request)
         if self.on_status:
             self.on_status(row)
         if self.publish is None or row["status"] != "publishing":
@@ -136,9 +141,25 @@ class DhwCommands:
                 error,
                 row["command_id"],
             )).fetchone()
+        if row["status"] == "published":
+            self._log_request(row, request)
         if self.on_status:
             self.on_status(row)
         return row
+
+    def _log_request(self, row: sqlite3.Row, request: TargetRequest) -> None:
+        path = self.store.path.with_name("commands.log")
+        mode = "real" if row["status"] == "published" else "simulated"
+        user = quote(row["username"], safe="@+")
+        line = (
+            f"{row['created_at']} [{mode}] [{user}] [/v1/{row['endpoint']}] "
+            f"[{request.model_dump_json()}]\n"
+        )
+        try:
+            with open(path, "a", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as log:
+                log.write(line)
+        except OSError:
+            _LOGGER.exception("Cannot append command %s to %s", row["command_id"], path)
 
     def _reserve(self, username: str, request: TargetRequest) -> sqlite3.Row:
         with self.store.command_transaction() as db:
