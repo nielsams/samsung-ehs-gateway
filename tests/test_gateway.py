@@ -85,6 +85,61 @@ def observe_target(store):
     receive(MQTTClient(store), "4235 0226", source=bytes.fromhex("200000"))
 
 
+def test_homepage_defaults_to_observed_registers(api, store):
+    assert api.get("/", auth=None).status_code == 401
+    assert "No registers observed yet" in api.get("/").text
+    observe_target(store)
+    receive(MQTTClient(store), "8238 0000", source=bytes.fromhex("100000"))
+    page = api.get("/")
+    assert page.headers["cache-control"] == "no-store"
+    assert 'aria-current="page">Register Values' in page.text
+    assert 'href="?tab=commands"' in page.text
+    assert page.text.count("<tr>") == 3
+    for field in ("indoor_unit", "200000", "0x4235", "dhw_target_temperature", "55.0", "°C",
+                  "outdoor_unit", "100000", "0x8238", "compressor_frequency", ">0</strong> Hz", ">good</span>"):
+        assert field in page.text
+    with store.command_transaction() as db:
+        db.execute("UPDATE registers SET confirmed = 0")
+    assert api.get("/").text.count(">stale</span>") == 2
+
+
+def test_homepage_shares_only_accepted_commands(api, dry_run, store):
+    assert api.get("/?tab=commands", auth=None).status_code == 401
+    observe_target(store)
+    assert simulate(dry_run, temperature=55).json()["status"] == "no_change"
+    assert simulate(dry_run, expected=53).json()["status"] == "rejected"
+    assert "No accepted commands" in api.get("/?tab=commands").text
+
+    result = simulate(dry_run, temperature=54.5).json()
+    page = api.get("/?tab=commands")
+    assert 'aria-current="page">Command Log' in page.text
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    assert page.headers["cache-control"] == "no-store"
+    assert page.text.count("<tr>") == 2
+    for field in ("simulated", "automation", "/v1/dhw/target", "55 °C", "54.5 °C"):
+        assert field in page.text
+    assert api.get("/v1/commands/" + result["command_id"]).status_code == 404
+
+
+def test_homepage_pages_newest_first_and_escapes_users(api, store, monkeypatch):
+    monkeypatch.setattr("samsungehs_gateway.api._PAGE_SIZE", 1)
+    with store.command_transaction() as db:
+        db.executemany("""
+            INSERT INTO commands (command_id, username, endpoint, source_address, message_id,
+                expected_value, requested_value, created_at, status, http_status)
+            VALUES (?, ?, 'dhw/target', '200000', 16949, 55, 54, '2026-12-20T20:00:00+00:00', ?, ?)
+        """, [
+            ("1", "older-user", "simulated", 200), ("2", "<writer>", "published", 202),
+            ("3", "pending-user", "publishing", 202), ("4", "unknown-user", "unknown", 503),
+        ])
+    first = api.get("/?tab=commands").text
+    assert "&lt;writer&gt;" in first and "<writer>" not in first and "older-user" not in first
+    assert ">real</span>" in first and 'href="?tab=commands&amp;page=2"' in first
+    second = api.get("/?tab=commands&page=2").text
+    assert "older-user" in second and 'href="?tab=commands&amp;page=1"' in second and "Older" not in second
+
+
 def test_command_log_appends_accepted_changes_only(store, dry_run, tmp_path):
     observe_target(store)
     path = tmp_path / "commands.log"

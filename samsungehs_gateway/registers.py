@@ -108,6 +108,14 @@ class RegisterStore:
                 (username, command_id),
             ).fetchone()
 
+    def accepted_commands(self, limit: int, offset: int) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._db.execute("""
+                SELECT created_at, status, username, endpoint, expected_value, requested_value
+                FROM commands WHERE status IN ('published', 'simulated')
+                ORDER BY rowid DESC LIMIT ? OFFSET ?
+            """, (limit, offset)).fetchall()
+
     def fresh(self, row: sqlite3.Row, now: datetime, max_age: int | None = None) -> bool:
         age = (now - datetime.fromisoformat(row["last_seen"])).total_seconds()
         limit = self._stale_seconds if max_age is None else min(self._stale_seconds, max_age)

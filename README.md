@@ -54,12 +54,14 @@ subsequent `main` snapshots also carry the latest values. See the
 
 ## HTTP API
 
-All endpoints require HTTP Basic authentication. Reads return only observed registers,
+All endpoints require HTTP Basic authentication. Register reads return only observed values,
 without polling the equipment. Missing data returns `404`. After a restart or freshness
 timeout, readings are marked `stale` until observed again.
 
 | GET path | Returns |
 |---|---|
+| `/` | Register Values (default tab): latest observed values by device, units, freshness and last seen time (UTC). Refresh to update. |
+| `/?tab=commands` | Command Log tab: all users' accepted commands from SQLite, newest first, 50 per page |
 | `/v1/status` | All registers by device |
 | `/v1/dhw`, `/v1/dhw/target`, `/v1/dhw/mode` | DHW readings and settings, setpoint or mode |
 | `/v1/heating`, `/v1/heating/offset` | Heating readings or water-law adjustment |
