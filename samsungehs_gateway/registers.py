@@ -28,6 +28,8 @@ class RegisterStore:
         self._stale_seconds = stale_seconds
         self.path = Path(path)
         self._lock = threading.Lock()
+        self.observations = threading.Condition(self._lock)
+        self.closed = False
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=0.25)
         self._db.row_factory = sqlite3.Row
         with self._db:
@@ -79,11 +81,20 @@ class RegisterStore:
                 self._db.execute("DROP TABLE legacy_commands")
             if migrate or not columns:
                 self._db.execute("PRAGMA user_version = 1")
+            for name, kind in (("verification", "TEXT"), ("attempts", "INTEGER"), ("retry_at", "TEXT")):
+                if name not in columns or migrate:
+                    self._db.execute(f"ALTER TABLE commands ADD COLUMN {name} {kind}")
             self._recovered = self._db.execute("""
                 UPDATE commands SET status = 'unknown', http_status = 503,
+                    verification = NULL,
                     error = 'Interrupted MQTT publish; delivery unknown, not retried'
                 WHERE status = 'publishing' RETURNING *
             """).fetchall()
+            self._recovered.extend(self._db.execute("""
+                UPDATE commands SET verification = 'failed',
+                    error = 'Verification interrupted by restart; not retried'
+                WHERE verification = 'pending' RETURNING *
+            """).fetchall())
             self._db.execute("""
                 CREATE INDEX IF NOT EXISTS commands_cooldown
                 ON commands(endpoint, created_at DESC) WHERE status IN ('simulated', 'published', 'unknown')
@@ -101,6 +112,12 @@ class RegisterStore:
             self._db.execute("BEGIN IMMEDIATE")
             yield self._db
 
+    @contextmanager
+    def watch_registers(self):
+        """Read observations and wait atomically without holding a SQLite transaction."""
+        with self.observations:
+            yield self._db
+
     def command(self, username: str, command_id: str) -> sqlite3.Row | None:
         with self._lock:
             return self._db.execute(
@@ -111,7 +128,7 @@ class RegisterStore:
     def accepted_commands(self, limit: int, offset: int) -> list[sqlite3.Row]:
         with self._lock:
             return self._db.execute("""
-                SELECT created_at, status, username, endpoint, expected_value, requested_value
+                SELECT created_at, status, username, endpoint, expected_value, requested_value, verification
                 FROM commands WHERE status IN ('published', 'simulated')
                 ORDER BY rowid DESC LIMIT ? OFFSET ?
             """, (limit, offset)).fetchall()
@@ -122,7 +139,9 @@ class RegisterStore:
         return bool(row["confirmed"]) and 0 <= age < limit
 
     def close(self) -> None:
-        with self._lock:
+        with self.observations:
+            self.closed = True
+            self.observations.notify_all()
             self._db.close()
 
     def observe(self, packet: ParsedPacket) -> None:
@@ -139,7 +158,7 @@ class RegisterStore:
                 rows.append((packet.source, message.message_id, json.dumps(value), now, now))
         if not rows:
             return
-        with self._lock, self._db:
+        with self.observations, self._db:
             self._db.executemany("""
                 INSERT INTO registers (source, message_id, value, last_seen, last_changed, confirmed)
                 VALUES (?, ?, ?, ?, ?, 1)
@@ -148,6 +167,7 @@ class RegisterStore:
                     last_changed = CASE WHEN value != excluded.value THEN excluded.last_seen ELSE last_changed END,
                     value = excluded.value, last_seen = excluded.last_seen, confirmed = 1
             """, rows)
+            self.observations.notify_all()
 
     def snapshot(self, ids: set[int] | None = None) -> list[dict]:
         with self._lock:

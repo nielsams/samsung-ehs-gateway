@@ -83,13 +83,47 @@ Both temperatures use 0.5 °C steps. The expected value must match a fresh indoo
 observation. Both modes enforce temperature limits, maximum change and cooldown.
 
 - `simulated` (application default) validates and records requests without sending commands.
-- `live` sends a change once to `MQTT_TOPIC_COMMAND` as a non-retained binary frame
+- `live` sends a change to `MQTT_TOPIC_COMMAND` as a non-retained binary frame
   (QoS 0, five-second expiry). `202 published` confirms a local send, **not equipment
-  acceptance**. Check `GET /v1/dhw/target` for the observed result.
+  acceptance**. Verification runs in the background.
 
 Both modes publish non-retained QoS 1 status events to `MQTT_TOPIC_COMMAND_STATUS`
 (default `/heatpump/command-status`). Requests never overwrite observations.
-The gateway never retries or replays commands, including those with `unknown` delivery.
+
+### Live command verification
+
+Before each live send (including retries), the gateway waits up to 10 seconds
+for the **next** 250 ms gap in raw MQTT traffic. Each non-retained message,
+including partial or corrupt frames, restarts the timer. If the gap was already
+longer than 250 ms when the command became ready, the gateway waits for the
+next burst to end instead of sending close to the next predicted burst.
+It rechecks the observed target and transport safeguards before sending.
+If no window opens within 10 seconds, it logs a warning and sends anyway,
+provided the target and transport checks still pass.
+MQTT timing approximates bus activity; it cannot guarantee a collision-free bus.
+
+Matching indoor NASA acknowledgements are logged with packet number and latency.
+An ACK alone does not confirm the target, and a missing ACK does not cause a
+duplicate write when the register already shows the requested value.
+
+Follow `GET /v1/commands/{command_id}` or the MQTT status events for the same ID.
+`status` describes transmission. `verification` starts as `pending` and becomes
+`confirmed` (`equipment_confirmed: true`) only when the indoor unit `200000`
+reports the requested target (`0x4235`) **after** the latest send. This confirms
+the setpoint, not that the water has reached that temperature.
+
+Each send needs a new reading within `WRITE_VERIFY_TIMEOUT` seconds (default 90).
+If the target remains at the expected value, the gateway waits for `WRITE_COOLDOWN`
+(20 seconds in Compose), rechecks freshness and write safeguards, and sends again
+with a new packet number. `WRITE_VERIFY_RETRIES` defaults to 2 (range 0–5), so
+`attempts` normally tops out at 3. Other changes are blocked while verification
+is pending. Missing telemetry, a conflicting target or uncertain delivery never
+triggers a blind retry. Restarts fail pending verification without replay.
+
+On failure the gateway logs an error and reports `verification: "failed"` with
+`alert: "dhw_target_verification_failed"` and a `detail` reason. An initial
+`unknown` send reports `alert: "dhw_target_delivery_unknown"` instead. Subscribe
+to the status topic and filter on `alert` for notifications.
 
 The gateway appends only accepted changes to `commands.log` beside
 `STATE_DB` (`./gateway-data/commands.log` in Compose). Example in UTC:

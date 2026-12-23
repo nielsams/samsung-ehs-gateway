@@ -1,12 +1,13 @@
 """Gateway behavior at the raw MQTT and authenticated HTTP boundaries."""
 
 import json
+import queue
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import bcrypt
 import pytest
@@ -238,7 +239,7 @@ def test_upgrade_keeps_mqtt_history_and_packet_sequence(tmp_path, password_file,
             assert old["status"] == "published" and old["transmitted"]
             assert old["packet_number"] == 5 and old["published_at"] == "2026-01-01T00:00:01+00:00"
             assert simulate(client).status_code == 202
-            publish.assert_called_once_with(54, 6)
+            publish.assert_called_once_with(54, 6, ANY)
     finally:
         upgraded.close()
 
@@ -367,6 +368,7 @@ def test_dry_run_freshness_and_restart(store, dry_run, tmp_path, password_file, 
     ("WRITE_MODE", "disabled"), ("WRITE_MODE", "mqtt-test"), ("WRITE_MODE", "dry-run"),
     ("WRITE_MODE", "live"), ("WRITABLE_ENDPOINTS", "*"), ("WRITABLE_ENDPOINTS", "dhw/mode"),
     ("WRITE_USERS", "*"), ("DHW_TARGET_MAX", "71"), ("WRITE_STATE_MAX_AGE", "0"),
+    ("WRITE_VERIFY_RETRIES", "6"), ("WRITE_VERIFY_TIMEOUT", "0"),
 ])
 def test_unsupported_configuration_fails_closed(store, password_file, monkeypatch, variable, value):
     monkeypatch.setenv(variable, value)
@@ -443,6 +445,221 @@ def test_timeout_is_not_retried_or_confirmed(test_transport, tmp_path):
     assert simulate(client).status_code == 429
     assert not (tmp_path / "commands.log").exists()
     gateway._client.publish.assert_called_once()
+
+
+def test_next_quiet_boundary_resets_on_raw_activity(test_transport, monkeypatch):
+    client, gateway = test_transport
+    clock = Mock()
+    clock.monotonic.return_value = 12.8
+    monkeypatch.setattr("samsungehs_gateway.mqtt_client.time", clock)
+    gateway._last_raw = 10.0
+    gateway._client.publish.return_value.rc = 0
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 1:
+            clock.monotonic.return_value = 13.0
+            receive(gateway, "4237 01c2", corrupt=True)
+        elif len(waits) == 2:
+            clock.monotonic.return_value = 13.1
+            gateway._on_message(Mock(), None, SimpleNamespace(topic="raw", payload=b"\x32", retain=False))
+        elif len(waits) == 3:
+            clock.monotonic.return_value = 13.2
+            receive(gateway, "4237 01c2", retained=True)
+        else:
+            assert len(waits) == 4
+            clock.monotonic.return_value += seconds
+
+    monkeypatch.setattr(gateway._bus, "wait", wait)
+    assert simulate(client).status_code == 202
+    assert waits == pytest.approx([10, 0.25, 0.25, 0.15])
+    assert clock.monotonic.return_value == pytest.approx(13.35)
+    gateway._client.publish.assert_called_once()
+
+
+def test_missed_boundary_sends_once_at_deadline(test_transport, monkeypatch, caplog):
+    client, gateway = test_transport
+    clock = Mock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr("samsungehs_gateway.mqtt_client.time", clock)
+    gateway._last_raw = 97.0
+
+    def wait(seconds):
+        assert seconds == 10
+        gateway._client.publish.assert_not_called()
+        clock.monotonic.return_value += seconds
+
+    monkeypatch.setattr(gateway._bus, "wait", wait)
+    gateway._client.publish.return_value.rc = 0
+    result = simulate(client)
+    assert result.status_code == 202
+    assert result.json()["verification"] == "pending"
+    assert "No quiet Samsung bus window in 10s" in caplog.text
+    gateway._client.publish.assert_called_once()
+
+
+@pytest.mark.parametrize(("value", "status"), [("021c", "no_change"), ("0208", "rejected")])
+@pytest.mark.parametrize("timeout", [0.05, 10])
+def test_target_rechecked_before_send(test_transport, monkeypatch, value, status, timeout):
+    client, gateway = test_transport
+    monkeypatch.setattr("samsungehs_gateway.mqtt_client.BUS_WAIT_SECONDS", timeout)
+    original = gateway._bus.wait
+    waits = []
+
+    def wait(seconds):
+        if not waits:
+            waits.append(seconds)
+            receive(gateway, f"4235 {value}", source=bytes.fromhex("200000"))
+        else:
+            original(seconds)
+
+    monkeypatch.setattr(gateway._bus, "wait", wait)
+    assert simulate(client).json()["status"] == status
+    gateway._client.publish.assert_not_called()
+
+
+def test_ack_matches_current_packet_but_does_not_confirm_target(test_transport, caplog):
+    client, gateway = test_transport
+    gateway._client.publish.return_value.rc = 0
+    result = simulate(client).json()
+    caplog.set_level("INFO")
+    ack = dict(source=bytes.fromhex("200000"), dest=bytes.fromhex("8000ff"), pkt_data_type=0x16)
+    receive(gateway, "", count=0, pkt_num=1, **ack)
+    receive(gateway, "", count=0, pkt_num=0, retained=True, **ack)
+    receive(gateway, "", count=0, pkt_num=0, corrupt=True, **ack)
+    assert "DHW ACK" not in caplog.text
+    receive(gateway, "", count=0, pkt_num=0, **ack)
+    assert "DHW ACK packet=0" in caplog.text
+    assert client.get("/v1/commands/" + result["command_id"]).json()["verification"] == "pending"
+
+
+@pytest.fixture
+def verification(store, password_file, monkeypatch):
+    monkeypatch.setenv("WRITE_MODE", "live")
+    monkeypatch.setenv("MQTT_TOPIC_COMMAND", "/isolated/dhw")
+    monkeypatch.setenv("WRITE_USERS", "automation")
+    monkeypatch.setenv("WRITABLE_ENDPOINTS", "dhw/target")
+    monkeypatch.setenv("WRITE_COOLDOWN", "1")
+    monkeypatch.setenv("WRITE_VERIFY_TIMEOUT", "2")
+    monkeypatch.setenv("WRITE_VERIFY_RETRIES", "1")
+    gateway = MQTTClient(store)
+    gateway._client = Mock()
+    events = queue.Queue()
+    packets = []
+
+    def publish(topic, payload, **kwargs):
+        if topic == "/isolated/dhw":
+            packets.append(payload)
+        else:
+            assert topic == "/heatpump/command-status"
+            events.put(json.loads(payload))
+        return Mock(rc=0)
+
+    gateway._client.publish.side_effect = publish
+    receive(gateway, "4235 0226", source=bytes.fromhex("200000"))
+    with TestClient(create_app(
+        store, password_file, connected=gateway.is_connected, publish=gateway.publish_target,
+        on_status=gateway.publish_status,
+    )) as client:
+        client.auth = ("automation", "test")
+        result = simulate(client).json()
+        assert events.get(timeout=1)["status"] == "publishing"
+        assert events.get(timeout=1) == result
+        assert result["verification"] == "pending" and result["attempts"] == 1
+        yield client, gateway, events, packets, "/v1/commands/" + result["command_id"]
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_retry_needs_new_readback_and_reports_outcome(verification, applied, caplog):
+    client, gateway, events, packets, history = verification
+    indoor = bytes.fromhex("200000")
+    receive(gateway, "4235 0226", source=indoor)
+    with pytest.raises(queue.Empty):
+        events.get(timeout=1.1)
+    receive(gateway, "4237 01c2", source=indoor)
+    retry = events.get(timeout=3)
+    assert retry["verification"] == "pending" and retry["attempts"] == 2
+    assert retry["packet_number"] == 1 and len(packets) == 2 and packets[0] != packets[1]
+    receive(gateway, "4235 021c" if applied else "4235 0226", source=indoor)
+    result = events.get(timeout=2)
+    assert result == client.get(history).json()
+    assert result["equipment_confirmed"] is applied
+    assert result["transmitted"] and result["attempts"] == 2 and len(packets) == 2
+    if applied:
+        assert result["verification"] == "confirmed" and "alert" not in result
+    else:
+        assert result["verification"] == "failed" and "exhausted" in result["detail"]
+        assert result["alert"] == "dhw_target_verification_failed"
+        assert result["command_id"] in caplog.text
+
+
+def test_no_fresh_target_alerts_without_resending(verification):
+    client, gateway, events, packets, history = verification
+    indoor = bytes.fromhex("200000")
+    receive(gateway, "4235 021c", source=indoor, retained=True)
+    receive(gateway, "4235 021c", source=indoor, pkt_data_type=0x13)
+    receive(gateway, "4237 021c", source=indoor)
+    result = events.get(timeout=4)
+    assert result == client.get(history).json()
+    assert result["alert"] and "Timed out" in result["detail"]
+    assert len(packets) == 1
+
+
+def test_confirmation_during_retry_bus_wait_avoids_duplicate(verification):
+    client, gateway, events, packets, history = verification
+    indoor = bytes.fromhex("200000")
+    receive(gateway, "4235 0226", source=indoor)
+    with pytest.raises(queue.Empty):
+        events.get(timeout=1.1)
+    receive(gateway, "4235 021c", source=indoor)
+    result = events.get(timeout=2)
+    assert result == client.get(history).json()
+    assert result["equipment_confirmed"] and result["attempts"] == 1
+    assert result["packet_number"] == 0 and len(packets) == 1
+
+
+def test_retry_respects_service_tool_block(verification):
+    client, gateway, events, packets, history = verification
+    receive(gateway, "4235 0226", source=bytes.fromhex("80ff00"), pkt_data_type=0x13)
+    receive(gateway, "4235 0226", source=bytes.fromhex("200000"))
+    result = events.get(timeout=3)
+    assert result == client.get(history).json()
+    assert result["alert"] and "Service tool" in result["detail"]
+    assert len(packets) == 1
+
+
+def test_pending_verification_is_not_replayed(verification, store):
+    _, _, _, packets, history = verification
+    store.close()
+    restored = RegisterStore(str(store.path))
+    try:
+        recovered = MQTTClient(restored)
+        recovered._client = Mock()
+        recovered._client.publish.return_value.rc = 0
+        recovered._on_connect(recovered._client, None, None, 0)
+        recovered._client.publish.assert_called_once()
+        event = recovered._client.publish.call_args
+        assert event.args == ("/heatpump/command-status",)
+        result = json.loads(event.kwargs["payload"])
+        assert history.endswith(result["command_id"])
+        assert result["verification"] == "failed" and result["alert"]
+        assert len(packets) == 1
+    finally:
+        restored.close()
+
+
+@pytest.mark.parametrize("value", ["021c", "0208"])
+def test_changed_target_during_cooldown_cancels_retry(verification, value):
+    client, gateway, events, packets, history = verification
+    indoor = bytes.fromhex("200000")
+    receive(gateway, "4235 0226", source=indoor)
+    receive(gateway, f"4235 {value}", source=indoor)
+    result = events.get(timeout=2)
+    assert result == client.get(history).json()
+    assert result["equipment_confirmed"] == (value == "021c")
+    assert ("alert" in result) == (value == "0208")
+    assert len(packets) == 1
 
 
 def test_only_one_publish_in_flight(test_transport):

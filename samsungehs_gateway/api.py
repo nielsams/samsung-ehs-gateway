@@ -4,6 +4,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable
+from contextlib import asynccontextmanager, nullcontext
 from html import escape
 from pathlib import Path
 from string import Template
@@ -14,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from .commands import DhwCommands, TargetRequest, command_result
+from .commands import DhwCommands, Publisher, TargetRequest, command_result
 from .registers import RegisterStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ def load_passwords(path: str) -> dict[str, bytes]:
 
 def create_app(
     store: RegisterStore, password_file: str, *, connected: Callable[[], bool] = lambda: False,
-    publish: Callable[[float, int], bool] | None = None,
+    publish: Publisher | None = None,
     on_status: Callable[[sqlite3.Row], None] | None = None, lifespan=None,
 ) -> FastAPI:
     passwords = load_passwords(password_file)
@@ -68,7 +69,15 @@ def create_app(
             raise HTTPException(403, "DHW target requests are disabled or not authorized")
         return username
 
-    app = FastAPI(openapi_url=None, dependencies=[Depends(authenticate)], lifespan=lifespan)
+    @asynccontextmanager
+    async def managed_lifespan(app: FastAPI):
+        async with lifespan(app) if lifespan else nullcontext():
+            try:
+                yield
+            finally:
+                commands.stop()
+
+    app = FastAPI(openapi_url=None, dependencies=[Depends(authenticate)], lifespan=managed_lifespan)
 
     def snapshot(ids: set[int] | None = None) -> list[dict]:
         try:
@@ -123,9 +132,10 @@ def create_app(
         rows = []
         for entry in entries[:_PAGE_SIZE]:
             mode = "real" if entry["status"] == "published" else "simulated"
+            verification = f' ({entry["verification"]})' if entry["verification"] else ""
             timestamp = escape(entry["created_at"][:19].replace("T", " "))
             rows.append(
-                f'<tr><td>{timestamp}</td><td><span class="{mode}">{mode}</span></td>'
+                f'<tr><td>{timestamp}</td><td><span class="{mode}">{mode}</span>{escape(verification)}</td>'
                 f'<td>{escape(entry["username"])}</td><td><code>/v1/{escape(entry["endpoint"])}</code></td>'
                 f'<td>{entry["expected_value"]:g} °C</td><td><strong>{entry["requested_value"]:g} °C</strong></td></tr>'
             )
@@ -142,7 +152,7 @@ def create_app(
             headings="<th>Date and time (UTC)</th><th>Mode</th><th>User</th><th>Endpoint</th>"
                      "<th>Expected</th><th>Requested</th>",
             rows="".join(rows), links=" ".join(links),
-            note="Real commands were published to MQTT, not necessarily confirmed by the heat pump. "
+            note="Confirmed means the indoor unit reported the requested target after publication. "
                  "Simulated commands were not sent.",
         )
 

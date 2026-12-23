@@ -7,6 +7,8 @@ import logging
 import os
 import sqlite3
 import threading
+import time
+from collections.abc import Callable
 from typing import Any
 
 import paho.mqtt.client as mqtt
@@ -14,7 +16,7 @@ import paho.mqtt.client as mqtt
 from .commands import INDOOR, TARGET, PublishBlocked, command_result, live_writes
 from .frame_buffer import FrameBuffer
 from .frame_decoder import FrameDecoder, is_telemetry
-from .frame_encoder import encode_dhw_target
+from .frame_encoder import JIG_SOURCE, encode_dhw_target
 from .frame_parser import FrameParser
 from .registers import RegisterStore
 
@@ -26,6 +28,9 @@ DEFAULT_TOPIC_RAW = "heatpump/raw"
 DEFAULT_TOPIC_DECODED = "heatpump/decoded"
 DEFAULT_MESSAGE_EXPIRY = 3600
 DEFAULT_BROADCAST_INTERVAL = 10
+BUS_QUIET_SECONDS = 0.250
+BUS_WAIT_SECONDS = 10
+BOUNDARY_SLACK_SECONDS = 0.025
 
 
 class MQTTClient:
@@ -43,6 +48,9 @@ class MQTTClient:
         self._topic_command = os.getenv("MQTT_TOPIC_COMMAND", "") if live_writes() else None
         self._target_seen = threading.Event()
         self._service_tool_seen = threading.Event()
+        self._bus = threading.Condition()
+        self._last_raw: float | None = None
+        self._awaiting_ack: tuple[int, float] | None = None
         if self._topic_status == os.getenv("MQTT_TOPIC_COMMAND"):
             raise ValueError("MQTT command and status topics must be distinct")
         for name, topic in (
@@ -82,11 +90,20 @@ class MQTTClient:
 
     def _on_disconnect(self, client: mqtt.Client, userdata: object, flags: mqtt.DisconnectFlags, rc: mqtt.ReasonCode, properties: mqtt.Properties | None = None) -> None:
         self._buffer.reset()
-        self._target_seen.clear()
+        with self._bus:
+            self._target_seen.clear()
+            self._last_raw = None
+            self._awaiting_ack = None
+            self._bus.notify_all()
         if not self._stop.is_set():
             _LOGGER.warning("Disconnected from MQTT broker (rc=%s), will auto-reconnect", rc)
 
     def _on_message(self, client: mqtt.Client, userdata: object, msg: mqtt.MQTTMessage) -> None:
+        if self._topic_command and not msg.retain:
+            # Even corrupt packets and partial frames indicate bus activity.
+            with self._bus:
+                self._last_raw = time.monotonic()
+                self._bus.notify_all()
         try:
             payload = msg.payload
             _LOGGER.debug(
@@ -103,6 +120,15 @@ class MQTTClient:
                     _LOGGER.debug("Parser rejected packet (%d bytes)", len(raw_packet))
                     continue
                 if not msg.retain:
+                    if (parsed.crc_ok and parsed.complete and parsed.packet_type == 1
+                            and parsed.data_type == 6 and not parsed.messages
+                            and parsed.source == INDOOR and parsed.destination == JIG_SOURCE):
+                        with self._bus:
+                            ack = self._awaiting_ack
+                            if ack and ack[0] == parsed.packet_number and time.monotonic() - ack[1] < 5:
+                                self._awaiting_ack = None
+                                _LOGGER.info("DHW ACK packet=%d after %.1f ms", ack[0],
+                                             (time.monotonic() - ack[1]) * 1000)
                     if self._topic_command and parsed.crc_ok and parsed.source.startswith("80"):
                         self._service_tool_seen.set()
                         _LOGGER.error("Service tool traffic detected; blocking commands until restart")
@@ -180,21 +206,55 @@ class MQTTClient:
         except (OSError, RuntimeError, ValueError):
             _LOGGER.exception("Cannot publish command status %s", result["command_id"])
 
-    def publish_target(self, temperature: float, packet_number: int) -> bool:
-        """Send once, without retention, retries, or any claim of equipment acceptance."""
+    def _check_transport(self) -> None:
         if not self._topic_command or not self.is_connected() or self._stop.is_set():
             raise PublishBlocked("MQTT command transport not ready")
         if self._service_tool_seen.is_set():
             raise PublishBlocked("Service tool detected; commands blocked until restart")
         if not self._target_seen.is_set():
             raise PublishBlocked("Waiting for a fresh DHW observation after connection or storage failure")
+
+    def _wait_for_boundary(self, after: float, deadline: float) -> float | None:
+        # An already long silence may be the end of a gap, just before the next burst.
+        while True:
+            self._check_transport()
+            now = time.monotonic()
+            if now >= deadline:
+                return None
+            boundary = self._last_raw + BUS_QUIET_SECONDS if self._last_raw is not None else after
+            if boundary <= after or now > boundary + BOUNDARY_SLACK_SECONDS:
+                self._bus.wait(deadline - now)
+            elif now < boundary:
+                self._bus.wait(min(boundary, deadline) - now)
+            else:
+                return boundary
+
+    def publish_target(self, temperature: float, packet_number: int, recheck: Callable[[], None]) -> bool:
+        """Queue one frame at the next quiet boundary or when the wait expires."""
         payload = encode_dhw_target(temperature, packet_number)
         properties = mqtt.Properties(mqtt.PacketTypes.PUBLISH)
         properties.MessageExpiryInterval = 5
+        started = time.monotonic()
+        deadline = started + BUS_WAIT_SECONDS
         try:
-            info = self._client.publish(
-                self._topic_command, payload=payload, qos=0, retain=False, properties=properties,
-            )
+            while True:
+                with self._bus:
+                    boundary = self._wait_for_boundary(started, deadline)
+                    last_raw = self._last_raw
+                recheck()
+                with self._bus:
+                    self._check_transport()
+                    now = time.monotonic()
+                    if boundary is None:
+                        _LOGGER.warning("No quiet Samsung bus window in %gs; sending DHW packet %d anyway",
+                                        BUS_WAIT_SECONDS, packet_number)
+                    elif self._last_raw != last_raw or now > boundary + BOUNDARY_SLACK_SECONDS or now >= deadline:
+                        continue
+                    info = self._client.publish(
+                        self._topic_command, payload=payload, qos=0, retain=False, properties=properties,
+                    )
+                    self._awaiting_ack = (packet_number, now) if info.rc == mqtt.MQTT_ERR_SUCCESS else None
+                    break
             if info.rc != mqtt.MQTT_ERR_SUCCESS:
                 _LOGGER.error("MQTT command publish failed: %s", mqtt.error_string(info.rc))
                 return False
@@ -230,7 +290,9 @@ class MQTTClient:
         _LOGGER.error("MQTT connection failed; retrying")
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._bus:
+            self._stop.set()
+            self._bus.notify_all()
         if self._publisher.is_alive():
             self._publisher.join()
         self._flush(self._client)

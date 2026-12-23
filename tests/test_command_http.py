@@ -109,7 +109,13 @@ def gateway(tmp_path_factory):
 
         messages = queue.Queue()
         subscribed = threading.Event()
-        monitor.on_message = lambda client, userdata, msg: messages.put(msg)
+        def record_message(client, userdata, msg):
+            messages.put(msg)
+            if msg.topic == STATUS_TOPIC and json.loads(msg.payload)["status"] == "publishing":
+                # Give the sender a fresh burst boundary even if the fixture has been idle.
+                client.publish("/heatpump/raw", b"\x00")
+
+        monitor.on_message = record_message
         monitor.on_subscribe = lambda *args: subscribed.set()
         monitor.loop_start()
         stack.callback(monitor.loop_stop)
